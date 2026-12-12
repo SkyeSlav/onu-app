@@ -510,6 +510,15 @@ class RouterApi(
         return null
     }
 
+    /** Firmware (software) version from deviceinfo.asp stDeviceInfo args:
+     *  (domain, SerialNumber, HardwareVersion, SoftwareVersion, ...). */
+    fun firmwareVersion(): String? {
+        val html = runCatching { getPage("html/ssmp/deviceinfo/deviceinfo.asp") }.getOrNull() ?: return null
+        val m = Regex("""new\s+stDeviceInfo\((.*?)\)""").find(html) ?: return null
+        val a = splitJsArgs(m.groupValues[1]).map { unescapeHx(it).trim() }
+        return a.getOrNull(3)?.takeIf { it.isNotBlank() }
+    }
+
     /** WAN totals: Pair(downBytes, upBytes) from waninfo.asp WANStats(...).
      *  Argument order on this firmware (rev_wan.asp): WANStats(domain,
      *  txPackets, txBytes, txErrors, txDiscarded, rxPackets, rxBytes, rxErrors, rxDiscarded)
@@ -525,7 +534,19 @@ class RouterApi(
             // pick the connection with the most traffic (the active internet WAN)
             if (best == null || (down + up) > (best!!.first + best!!.second)) best = down to up
         }
-        return best
+        if (best != null && (best!!.first > 0 || best!!.second > 0)) return best
+        // Other firmware variants expose WanEthStats(domain, BytesReceived,
+        // PacketsReceived, BytesSent, PacketsSent) instead of WANStats.
+        for (m in Regex("""new\s+WanEthStats\((.*?)\)""").findAll(html)) {
+            val a = splitJsArgs(m.groupValues[1]).map { unescapeHx(it).trim() }
+            if (a.size < 5) continue
+            val down = a[1].toLongOrNull() ?: 0L
+            val up = a[3].toLongOrNull() ?: 0L
+            if (best == null || (down + up) > (best!!.first + best!!.second)) best = down to up
+        }
+        // Some firmware reports the stats objects with zero counters for this
+        // account level; treat that as unavailable instead of showing 0 B.
+        return best?.takeIf { it.first > 0 || it.second > 0 }
     }
 
     /** Router Wi-Fi names (SSIDs), read live from the basic/info pages. */
@@ -750,12 +771,27 @@ class RouterApi(
             domains.associateWith { "" })
     }
 
-    /** Reboot — VERIFIED node from reset.asp (Reboot() -> set.cgi ResetBoard, token only). */
-    fun reboot(): Boolean = try {
-        htmlWrite("set.cgi", "InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard",
-            "html/ssmp/reset/reset.asp", emptyMap())
-        true
-    } catch (e: Exception) { true } // connection usually drops as the router goes down
+    /**
+     * Reboot via set.cgi ResetBoard. The token normally comes from reset.asp,
+     * but some firmware variants have no reset page at all (404), so fall
+     * back to borrowing the token from deviceinfo.asp.
+     * @return true if the write was accepted or the connection dropped as
+     * the router went down, false if the router refused it.
+     */
+    fun reboot(): Boolean {
+        val node = "InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard"
+        for (page in listOf("html/ssmp/reset/reset.asp", "html/ssmp/deviceinfo/deviceinfo.asp")) {
+            try {
+                val r = htmlWrite("set.cgi", node, page, emptyMap())
+                if (r is WriteResult.Success) return true
+                if (r is WriteResult.Failed && r.reason == "no token") continue
+                return false
+            } catch (e: Exception) {
+                return true // connection drops as the router reboots
+            }
+        }
+        return false
+    }
 
     /** Lightweight liveness/session check. */
     fun pingAlive(): Boolean = try { getPage("html/get_swm_status.asp"); true } catch (e: Exception) { false }
