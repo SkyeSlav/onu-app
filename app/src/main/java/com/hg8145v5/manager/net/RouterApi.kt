@@ -1,5 +1,6 @@
 package com.hg8145v5.manager.net
 
+import okhttp3.ConnectionPool
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -97,7 +98,11 @@ class RouterApi(
     private var username: String = "admin",
     private var password: String = ""
 ) {
-    private val base = "https://$host"
+    // Some ISP firmware variants only accept login over plain HTTP even though the
+    // HTTPS pages load, so the scheme is negotiated at login time and then kept
+    // for every later request in the session.
+    @Volatile private var scheme: String = lastWorkingScheme ?: "https"
+    private val base: String get() = "$scheme://$host"
     private var sessionCookie: String? = null   // e.g. "Cookie=sid=<hash>:Language:english:id=1"
 
     // Sockets can be pinned to the Wi-Fi network; otherwise Android may route our requests to
@@ -143,8 +148,23 @@ class RouterApi(
     }
 
     // ---- login (3-step challenge) ----
-    /** @return true on success (Set-Cookie received). */
+    /**
+     * Tries the last scheme that worked first, then HTTPS, then HTTP.
+     * @return true on success (Set-Cookie received).
+     */
     fun login(): Boolean {
+        val order = listOfNotNull(lastWorkingScheme, "https", "http").distinct()
+        for (candidate in order) {
+            scheme = candidate
+            if (loginOnce()) {
+                lastWorkingScheme = candidate
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun loginOnce(): Boolean {
         sessionCookie = null
         val token = post("/asp/GetRandCount.asp", body = FormBody.Builder().build(),
             cookie = "Cookie=body:english:id=-1", raw = true)
@@ -162,16 +182,18 @@ class RouterApi(
         val req = Request.Builder()
             .url("$base/login.cgi")
             .header("Cookie", "Cookie=body:english:id=-1")
+            .header("Connection", "keep-alive")
             .post(form)
             .build()
-        client.newCall(req).execute().use { resp ->
-            val setCookie = resp.headers("Set-Cookie").firstOrNull { it.contains("sid=") }
-            if (setCookie != null) {
-                sessionCookie = setCookie.substringBefore(';').trim()
-                return true
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                val setCookie = resp.headers("Set-Cookie").firstOrNull { it.contains("sid=") }
+                if (setCookie != null) {
+                    sessionCookie = setCookie.substringBefore(';').trim()
+                    true
+                } else false
             }
-        }
-        return false
+        }.getOrDefault(false)
     }
 
     // ---- logout (real server-side logout, frees the admin slot) ----
@@ -795,6 +817,7 @@ class RouterApi(
     // ---- low level POST helper (used by login) ----
     private fun post(path: String, body: okhttp3.RequestBody, cookie: String?, raw: Boolean): String? {
         val b = Request.Builder().url("$base$path").post(body)
+            .header("Connection", "keep-alive")
         if (cookie != null) b.header("Cookie", cookie)
         return try {
             client.newCall(b.build()).execute().use { it.body?.string() }
@@ -837,6 +860,10 @@ class RouterApi(
         }
         return OkHttpClient.Builder()
             .apply { boundSockets?.let { socketFactory(it) } }
+            // One pooled connection: some firmware binds the login token to the
+            // TCP connection that requested it, so the token fetch and the
+            // login post must reuse the same socket.
+            .connectionPool(ConnectionPool(1, 5, TimeUnit.MINUTES))
             .sslSocketFactory(ssl.socketFactory, trustAll)
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .connectTimeout(connect, TimeUnit.SECONDS)
@@ -845,6 +872,8 @@ class RouterApi(
     }
 
     companion object {
+        /** Scheme that last logged in successfully, remembered for this process. */
+        @Volatile var lastWorkingScheme: String? = null
         const val MAC_FILTER_PAGE = "html/bbsp/macfilter/macfilter.asp"
         const val WLAN_PAGE = "html/amp/wlanbasic/WlanBasic.asp"
         const val DEV_DETAIL_PAGE = "html/bbsp/userdevinfo/userdetdevinfo.asp"
